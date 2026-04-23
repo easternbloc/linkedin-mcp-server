@@ -239,6 +239,66 @@ class LinkedInExtractor:
         except Exception:
             logger.debug("OpenToWork API capture failed for %s", url)
 
+    async def _scrape_open_to_work_preferences(self) -> dict[str, Any] | None:
+        """Click 'Show details' on the OTW card and parse job preferences."""
+        try:
+            show_details = self._page.get_by_text("Show details", exact=True)
+            if not await show_details.count():
+                return None
+            await show_details.first.click()
+            await asyncio.sleep(2)
+
+            modal = self._page.locator("[role='dialog']")
+            if not await modal.count():
+                modal = self._page.locator("text='Job preferences'").locator("..")
+            modal_text = await modal.first.inner_text() if await modal.count() else ""
+            if not modal_text:
+                modal_text = await self._page.inner_text("body")
+
+            prefs: dict[str, Any] = {}
+            field_map = {
+                "Job titles": "job_titles",
+                "Location types": "location_types",
+                "Locations (on-site)": "locations_onsite",
+                "Locations (remote)": "locations_remote",
+                "Start date": "start_date",
+                "Employment types": "employment_types",
+            }
+            ordered_fields = list(field_map.keys())
+
+            for i, field in enumerate(ordered_fields):
+                if field not in modal_text:
+                    continue
+                idx = modal_text.index(field) + len(field)
+                end_markers = ordered_fields[i + 1 :] + [
+                    "Share profile",
+                    "Message Kieran",
+                    "Message ",
+                    "Looking for a new job",
+                ]
+                end_idx = len(modal_text)
+                for marker in end_markers:
+                    pos = modal_text.find(marker, idx)
+                    if pos != -1 and pos < end_idx:
+                        end_idx = pos
+                value = modal_text[idx:end_idx].strip()
+                if value:
+                    prefs[field_map[field]] = value
+
+            # Close the modal
+            close_btn = self._page.locator("[aria-label='Dismiss']")
+            if await close_btn.count():
+                await close_btn.first.click()
+                await asyncio.sleep(0.5)
+            else:
+                await self._page.keyboard.press("Escape")
+                await asyncio.sleep(0.5)
+
+            return prefs if prefs else None
+        except Exception:
+            logger.debug("Failed to scrape OTW preferences")
+            return None
+
     @staticmethod
     def _normalize_body_marker(value: Any) -> str:
         """Compress body text into a short, single-line diagnostic marker."""
@@ -1011,11 +1071,15 @@ class LinkedInExtractor:
             result["references"] = references
         if section_errors:
             result["section_errors"] = section_errors
-        result["open_to_work"] = (
-            self._open_to_work_data.get("open_to_work", False)
-            if self._open_to_work_data is not None
-            else None
-        )
+        if self._open_to_work_data is not None and self._open_to_work_data.get(
+            "open_to_work"
+        ):
+            prefs = await self._scrape_open_to_work_preferences()
+            result["open_to_work"] = prefs if prefs else True
+        elif self._open_to_work_data is not None:
+            result["open_to_work"] = False
+        else:
+            result["open_to_work"] = None
 
         if callbacks:
             await callbacks.on_complete("person profile", result)
